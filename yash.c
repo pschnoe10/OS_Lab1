@@ -271,46 +271,202 @@ static int run_pipeline(const Command *left, const Command *right){
     return 0;
 }
 
-int run_command(const Command *cmd){
+static void update_jobs_from_waitpid(void){
+    int status;
+    pid_t pid;
+
+    while((pid = waitpid(-1,&status, WNOHANG | WUNTRACED | WCONTINUED))>0){
+        pid_t pgid = getpgid(pid);
+        if(pgid<0) continue;
+
+        Job *j = find_job_by_pgid(pgid);
+        if(!j) continue;
+
+        if(WIFSTOPPED(status)){
+            j->state = JOB_STOPPED;
+        } else if(WIFCONTINUED(status)){
+            j->state = JOB_RUNNING;
+        } else if(WIFEXITED(status) || WIFSIGNALED(status)){
+            j->state = JOB_DONE;
+        }
+    }
+    sigchild_pending=0;
+}
+
+static void print_done(void){
+    for(int i=0;i<MAX_JOBS; i++){
+        if(!job_table[i].used) continue;
+        if(job_table[i].state == JOB_DONE && !job_table[i].notified_done){
+            printf("[%d]- Done %s\n",job_table[i].job_id, job_table[i].cmdline);
+            job_table[i].notified_done=1;
+            job_table[i].used =0;
+        }
+    }
+}
+
+static int wait_for_foreground_job(pid_t pgid){
+    int status;
+    pid_t w;
+
+    while(1){
+        w=waitpid(-pgid, &status, WUNTRACED);
+
+        if(w<0){
+            if(errno == EINTR) continue;
+            break;
+        }
+
+        if(WIFSTOPPED(status)){
+            Job *j = find_job_by_pgid(pgid);
+            if(j) j->state = JOB_STOPPED;
+            return 0;
+        }
+
+        if(WIFEXITED(status) || WIFSIGNALED(status)){
+            continue;
+        }
+    }
+    return 0;
+}
+
+static const char* state_str(job_state_t st){
+    switch(st){
+        case JOB_RUNNING: return "Running";
+        case JOB_STOPPED: return "Stopped";
+        case JOB_DONE: return "Done";
+    }
+    return "";
+}
+
+static void builtin_jobs(void){
+    Job *recent = most_recent_job();
+
+    for(int i=0; i<MAX_JOBS; i++){
+        if(!job_table[i].used) continue;
+        if(job_table[i].state == JOB_DONE) continue;
+        char pm = (recent && job_table[i].job_id == recent->job_id) ? '+' : '-';
+
+        printf("[%d] %c %s %s%s\n", job_table[i].job_id,pm,state_str(job_table[i].state),job_table[i].cmdline, (job_table[i].state == JOB_RUNNING ? " &": ""));
+    }
+}
+
+static void builtin_fg(void){
+    Job *j = most_recent_job();
+    if(!j) return;
+
+    printf("%s\n",j->cmdline);
+    kill(-j->pgid, SIGCONT);
+    j->state = JOB_RUNNING;
+    tcsetpgrp(STDIN_FILENO, j->pgid);
+    wait_for_foreground_job(j->pgid);
+    tcsetpgrp(STDIN_FILENO, shell_pgid);
+    update_jobs_from_waitpid();
+
+    if(j->state == JOB_DONE){
+        j->used=0;
+    }
+}
+
+static void builtin_bg(void){
+    Job *j = most_recent_stopped_job();
+    if(!j) return;
+
+    kill(-j->pgid, SIGCONT);
+    j->state = JOB_RUNNING;
+    Job *recent = most_recent_job();
+    char pm = (recent && j->job_id == recent->job_id) ? '+' : '-';
+    printf("[%d] %c Running %s &\n", j->job_id, pm, j->cmdline);
+}
+
+int run_command(const Command *cmd, const char *cmdline){
     if(!cmd || !cmd->argv[0]){
         (void)write(STDOUT_FILENO, "\n", 1);
         return 0;
     }
 
+    sigset_t block, prev;
+    sigemptyset(&block);
+    sigaddset(&block,SIGCHLD);
+    sigprocmask(SIG_BLOCK, &block, &prev);
+
     pid_t pid = fork();
     if(pid<0){
+        sigprocmask(SIG_SETMASK, &prev, NULL);
         perror("fork");
         return -1;
     }
     if(pid==0){
-        // Child process
+        sigprocmask(SIG_SETMASK, &prev, NULL);
+        setpgid(0,0);
         set_child_default_signal(SIGINT);
         set_child_default_signal(SIGTSTP);
 
-        if(apply_redirections(cmd)<0){
-            perror("redirection");
-            exit(1);
-        }
+        if(apply_redirections(cmd)<0) exit(1);
 
-        execvp(cmd->argv[0], cmd->argv);
-        perror("execvp");
+        execvp(cmd->argv[0],cmd->argv);
         exit(1);
-    }
-        // Parent process
-        if(cmd->background){
-            return 0;
-            // LATER: ADD TO JOB TABLE
-        }
-        int status =0;
-        while(waitpid(pid, &status, 0)<0){
-            if(errno == EINTR) continue;
-            break;
-        }
 
-        if(WIFEXITED(status) && WEXITSTATUS(status) == 127){
-            (void)write(STDOUT_FILENO, "\n", 1);
-        }
-     return 0;
+        // // Child process
+        // set_child_default_signal(SIGINT);
+        // set_child_default_signal(SIGTSTP);
+
+        // if(apply_redirections(cmd)<0){
+        //     perror("redirection");
+        //     exit(1);
+        // }
+
+        // execvp(cmd->argv[0], cmd->argv);
+        // perror("execvp");
+        // exit(1);
+    }
+
+    // Parent puts child in its own group
+    setpgid(pid,pid);
+
+    //Update job table
+    Job *j = add_job(pid,JOB_RUNNING, cmdline);
+
+    // Too many jobs (>20)
+    if(!j){
+        kill(-pid,SIGKILL);
+        sigprocmask(SIG_SETMASK, &prev, NULL);
+        return -1;
+    }
+
+    sigprocmask(SIG_SETMASK, &prev, NULL);
+
+    if(cmd->background){
+        return 0;
+    }
+
+    // Give terminal to child group
+    tcsetpgrp(STDIN_FILENO, pid);
+    wait_for_foreground_job(pid);
+    tcsetpgrp(STDIN_FILENO, shell_pgid);
+    update_jobs_from_waitpid();
+
+    Job *jf = find_job_by_pgid(pid);
+    if(jf && jf->state == JOB_DONE){
+        jf->used = 0;
+    }
+    return 0;
+
+
+        // Parent process
+    //     if(cmd->background){
+    //         return 0;
+    //         // LATER: ADD TO JOB TABLE
+    //     }
+    //     int status =0;
+    //     while(waitpid(pid, &status, 0)<0){
+    //         if(errno == EINTR) continue;
+    //         break;
+    //     }
+
+    //     if(WIFEXITED(status) && WEXITSTATUS(status) == 127){
+    //         (void)write(STDOUT_FILENO, "\n", 1);
+    //     }
+    //  return 0;
 }
 
 int parse_line(char *line, ParsedLine *out){
@@ -392,6 +548,7 @@ int main(int argc, char *argv[]){
     char line[2048];
     
     while(1){
+        if(sigchild_pending) update_jobs_from_waitpid();
         printf("# ");
         fflush(stdout);
 
@@ -399,17 +556,57 @@ int main(int argc, char *argv[]){
         if(!fgets(line,sizeof(line), stdin)){
             break;
         }
+
+        if(sigchild_pending) update_jobs_from_waitpid();
+        print_done();
+
+        char line_copy[CMDLINE_MAX];
+        strncpy(line_copy, line, CMDLINE_MAX-1);
+        line_copy[CMDLINE_MAX-1]='\0';
+        size_t n = strlen(line_copy);
+        if(n>0 && line_copy[n-1]=='\n') line_copy[n-1]='\0';
+
         ParsedLine p;
-        if(parse_line(line, &p)==0){
-            if(p.has_pipe){
-                run_pipeline(&p.cmd1, &p.cmd2);
-            } else{
-                run_command(&p.cmd1);
+        if (parse_line(line, &p)!=0){
+            printf("\n");
+            continue;
+        }
+
+        if(!p.has_pipe && p.cmd1.argv[0]){
+            if(strcmp(p.cmd1.argv[0], "jobs")==0){
+                builtin_jobs();
+                continue;
             }
+            if(strcmp(p.cmd1.argv[0], "fg")==0){
+                builtin_fg();
+                continue;
+            }
+            if(strcmp(p.cmd1.argv[0], "bg")==0){
+                builtin_bg();
+                continue;
+            }
+        }
+
+        if(p.has_pipe){
+            // TO DO
+            printf("Pipeline job control not wired yet.\n");
         } else{
-           printf("\n");
+            run_command(&p.cmd1, line_copy);
         }
     }
     return 0;
+
+    //     ParsedLine p;
+    //     if(parse_line(line, &p)==0){
+    //         if(p.has_pipe){
+    //             run_pipeline(&p.cmd1, &p.cmd2);
+    //         } else{
+    //             run_command(&p.cmd1);
+    //         }
+    //     } else{
+    //        printf("\n");
+    //     }
+    // }
+    // return 0;
 
 }
